@@ -242,6 +242,66 @@ else
   fail "port 9100 not listening - is node_exporter running?"
 fi
 
+# ------------------------------------------------- 9. fleet DNS (07-dns.sh)
+section "9. fleet DNS -> Pi-hole pair (scripts/07-dns.sh)"
+FLEET_DNS="192.168.0.202,192.168.0.204"
+if have nmcli; then
+  _dev="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+  _conn="$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null |
+             awk -F: -v d="${_dev}" '$2 == d {print $1; exit}')"
+  if [[ -n "${_conn}" ]]; then
+    _dns="$(nmcli -g ipv4.dns con show "${_conn}" 2>/dev/null | tr ';' ',' | sed 's/,$//')"
+    if [[ "${_dns}" == "${FLEET_DNS}" ]]; then
+      pass "NM '${_conn}' ipv4.dns = Pi-hole pair"
+    else
+      fail "NM '${_conn}' ipv4.dns = '${_dns:-<unset>}' (want ${FLEET_DNS}) - re-run scripts/07-dns.sh"
+    fi
+  else
+    fail "no active NM connection on ${_dev:-<none>} - cannot verify the DNS profile"
+  fi
+  # wlan0 must not re-inject router DHCP DNS (currently hands out .201)
+  _wdev="$(nmcli -t -f DEVICE,TYPE device status 2>/dev/null | awk -F: '$2 == "wifi" {print $1; exit}')"
+  if [[ -n "${_wdev}" ]]; then
+    _wconn="$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null |
+                awk -F: -v d="${_wdev}" '$2 == d {print $1; exit}')"
+    if [[ -n "${_wconn}" ]]; then
+      _wdns="$(nmcli -g ipv4.dns con show "${_wconn}" 2>/dev/null | tr ';' ',' | sed 's/,$//')"
+      _wign="$(nmcli -g ipv4.ignore-auto-dns con show "${_wconn}" 2>/dev/null | tr -d ';')"
+      if [[ "${_wdns}" == "${FLEET_DNS}" && "${_wign}" == "yes" ]]; then
+        pass "wlan0 '${_wconn}': pair DNS + ignore-auto-dns=yes"
+      else
+        fail "wlan0 '${_wconn}': dns='${_wdns:-<unset>}' ignore-auto-dns='${_wign:-?}' (want pair + yes) - re-run scripts/07-dns.sh"
+      fi
+    else
+      skip "wifi device ${_wdev} has no active connection"
+    fi
+  else
+    skip "no wifi device"
+  fi
+else
+  skip "nmcli not available"
+fi
+if grep -q "192.168.0.202" /etc/resolv.conf 2>/dev/null &&
+   grep -q "192.168.0.204" /etc/resolv.conf 2>/dev/null; then
+  pass "/etc/resolv.conf lists both pair servers"
+else
+  fail "/etc/resolv.conf missing pair servers: $(grep -h '^nameserver' /etc/resolv.conf 2>/dev/null | tr '\n' ' ')"
+fi
+if grep -q "192.168.0.201" /etc/resolv.conf 2>/dev/null; then
+  warn "/etc/resolv.conf still lists 192.168.0.201 (retiring BOYLEWAVE) - re-run scripts/07-dns.sh or reboot"
+else
+  pass "no stale .201 in /etc/resolv.conf"
+fi
+if have tailscale && systemctl is-active --quiet tailscaled 2>/dev/null; then
+  if head -3 /etc/resolv.conf 2>/dev/null | grep -qi "tailscale"; then
+    fail "/etc/resolv.conf is tailscale-generated - run: sudo tailscale set --accept-dns=false, then re-run scripts/07-dns.sh"
+  else
+    pass "tailscaled active but not managing /etc/resolv.conf (accept-dns off)"
+  fi
+else
+  skip "tailscaled not running - resolv.conf ownership check n/a"
+fi
+
 printf '\n%s\n' "${B}== summary ==${N}"
 echo "  pass: ${PASS}  fail: ${FAIL}  warn: ${WARN}  skip: ${SKIP}"
 [[ "${FAIL}" -eq 0 ]] && exit 0 || exit 1
